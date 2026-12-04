@@ -49,7 +49,9 @@ public enum NinebotFrames {
 
     public static func isMatchingIAPAck(_ frame: [UInt8], minimumAckIndex: Int) -> Bool {
         guard frame.count >= 7 else { return false }
-        if minimumAckIndex < 0 || frame[6] == 0 { return true }
+        // Java: a non-zero status is always accepted; only status == 0 carries
+        // a meaningful 32-bit index that must have advanced.
+        if minimumAckIndex < 0 || frame[6] != 0 { return true }
         guard frame.count >= 11 else { return true }
         return readIntLE(frame, 7) >= minimumAckIndex
     }
