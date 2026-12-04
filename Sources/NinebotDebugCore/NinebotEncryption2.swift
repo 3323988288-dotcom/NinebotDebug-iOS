@@ -166,14 +166,14 @@ public final class NinebotEncryption2 {
 
         var header = [UInt8](repeating: 0, count: 16)
         for index in 0..<min(3, plainFrame.count) { header[index] = plainFrame[index] }
-        state = AES128.encryptBlock(key: key, block: xor(state, header))
+        state = AES128.encryptBlock(key: key, block: Self.xor(state, header))
 
         var offset = 3
         while offset < plainFrame.count {
             var bodyBlock = [UInt8](repeating: 0, count: 16)
             let length = min(16, plainFrame.count - offset)
             for index in 0..<length { bodyBlock[index] = plainFrame[offset + index] }
-            state = AES128.encryptBlock(key: key, block: xor(state, bodyBlock))
+            state = AES128.encryptBlock(key: key, block: Self.xor(state, bodyBlock))
             offset += 16
         }
 
