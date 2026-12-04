@@ -1,0 +1,39 @@
+name: iOS build (unsigned IPA)
+
+# macOS required (CoreBluetooth / SwiftUI / UIKit). Triggered manually: this
+# workspace routes GitHub runners to Namespace Ubuntu profiles, where macOS
+# labels are not available.
+on:
+  workflow_dispatch:
+
+jobs:
+  build-ios:
+    name: Build unsigned IPA
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select newest Xcode
+        run: |
+          set -euo pipefail
+          XCODE_PATH=$(ls -d /Applications/Xcode*.app | sort -V | tail -1)
+          sudo xcode-select -s "$XCODE_PATH"
+          xcodebuild -version
+      - name: XcodeGen
+        run: brew install xcodegen
+      - name: Generate
+        run: xcodegen generate --spec ios/project.yml
+      - name: Build
+        run: |
+          xcodebuild -project ios/NinebotDebug.xcodeproj -scheme NinebotDebug \
+            -configuration Release -sdk iphoneos -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+      - name: Package
+        run: |
+          mkdir -p out/Payload
+          cp -R build/Build/Products/Release-iphoneos/NinebotDebug.app out/Payload/
+          cd out && zip -qry NinebotDebug-unsigned.ipa Payload
+          shasum -a 256 NinebotDebug-unsigned.ipa > NinebotDebug-unsigned.ipa.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NinebotDebug-unsigned-ipa
+          path: out/

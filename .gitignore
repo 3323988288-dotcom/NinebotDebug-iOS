@@ -1,0 +1,9 @@
+.DS_Store
+.build/
+.swiftpm/
+build/
+out/
+DerivedData/
+*.ipa
+*.xcuserstate
+ios/NinebotDebug.xcodeproj/
