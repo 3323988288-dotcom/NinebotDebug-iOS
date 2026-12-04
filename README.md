@@ -63,6 +63,15 @@ CI：`.github/workflows/core.yml`（Linux 容器 `swift test`）、
 2. **「退出」不强制杀进程**：免责声明页的「退出」在 iOS 上改为停留在启动页（系统不允许
    Android 那种 `finishAndRemoveTask()`），其余流程一致。
 
+## 验证
+
+| 项 | 结果 |
+|---|---|
+| `swift test` | **19/19 通过**（Java 向量 + 目录 + 帧 + ACK + MD5/SHA-1） |
+| iOS 编译 | macOS 15.7.5 / Xcode 16.0 · **BUILD SUCCEEDED** |
+| 固件资源 | 13 个 .bin 已进 bundle（6,947,329 B 的 IPA） |
+| IPA SHA-256 | `f57070876262832d0ba68d5904bb64b02910e57525bfcfa86382905bd28c4d84` |
+
 ## 真机未验证
 
 BLE 与固件写入需要真车 + 真仪表；本仓库只保证编译、协议向量与逻辑移植一致。
