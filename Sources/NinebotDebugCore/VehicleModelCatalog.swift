@@ -1,5 +1,4 @@
 import Foundation
-import BFGCore
 
 /// Port of `com.reawork.tftpatcher.VehicleModelCatalog`.
 ///
