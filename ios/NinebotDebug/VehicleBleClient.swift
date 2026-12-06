@@ -65,6 +65,10 @@ public final class VehicleBleClient: NSObject {
     private let stateQueue = DispatchQueue(label: "vehicle-ble.state")
     private let workQueue = DispatchQueue(label: "vehicle-ble.work", qos: .userInitiated)
     private let cbQueue = DispatchQueue(label: "vehicle-ble.cb")
+    /// Completions are delivered here, never on `stateQueue`. Delivering them on
+    /// the state queue made the receiver's `stateQueue.sync` a re-entrant
+    /// dispatch_sync, which aborts with SIGTRAP (EXC_BREAKPOINT) on iOS 17.
+    private let callbackQueue = DispatchQueue(label: "vehicle-ble.callback")
     private let writeQueue = DispatchQueue(label: "vehicle-ble.write")
 
     private var central: CBCentralManager!
@@ -707,7 +711,7 @@ public final class VehicleBleClient: NSObject {
     ) {
         stateQueue.async {
             guard self.pending == nil else {
-                completion(.failure(Failure.message("上一条 BLE 请求尚未完成")))
+                self.deliver(.failure(Failure.message("上一条 BLE 请求尚未完成")), to: completion)
                 return
             }
             let id = self.nextPendingID
@@ -724,14 +728,14 @@ public final class VehicleBleClient: NSObject {
                 }
             } catch {
                 self.pending = nil
-                completion(.failure(error))
+                self.deliver(.failure(error), to: completion)
                 return
             }
 
             self.stateQueue.asyncAfter(deadline: .now() + timeout) {
                 guard let pending = self.pending, pending.id == id else { return }
                 self.pending = nil
-                pending.box.completion(.failure(Failure.timeout))
+                self.deliver(.failure(Failure.timeout), to: pending.box.completion)
                 self.authenticated = false
                 self.dispatchFailure("车辆响应超时，已断开连接")
             }
@@ -785,20 +789,25 @@ public final class VehicleBleClient: NSObject {
             }
             if pending.box.predicate(plain) {
                 self.pending = nil
-                pending.box.completion(.success(plain))
+                self.deliver(.success(plain), to: pending.box.completion)
             } else if let interim = pending.box.interim {
                 interim(plain)
             }
         } catch {
             self.pending = nil
-            pending.box.completion(.failure(error))
+            self.deliver(.failure(error), to: pending.box.completion)
         }
+    }
+
+    /// Runs a completion off `stateQueue`.
+    private func deliver<T>(_ value: T, to completion: @escaping (T) -> Void) {
+        callbackQueue.async { completion(value) }
     }
 
     private func failPendingLocked(_ error: Error) {
         guard let pending else { return }
         self.pending = nil
-        pending.box.completion(.failure(error))
+        deliver(.failure(error), to: pending.box.completion)
     }
 
     // MARK: - Sending
@@ -819,14 +828,16 @@ public final class VehicleBleClient: NSObject {
     }
 
     private func sendEncryptedNoWait(_ plain: [UInt8], wait: TimeInterval) throws {
-        try stateQueue.sync {
+        // Encrypt on the state queue, write outside it: the write blocks on a
+        // GATT callback and must never hold the crypto lock.
+        let wire = try stateQueue.sync { () throws -> [UInt8] in
             guard let encryption else { throw Failure.message("Encryption2 未初始化") }
             let value = counter
             guard value <= 0xFFFF else { throw Failure.message("Encryption2 计数器已用尽") }
             counter += 1
-            let wire = try encryption.encryptFrame(counter: value, plainFrame: plain)
-            try self.writeWire(wire, wait: wait)
+            return try encryption.encryptFrame(counter: value, plainFrame: plain)
         }
+        try writeWire(wire, wait: wait)
     }
 
     private func sendNoWait(_ plain: [UInt8]) throws {
