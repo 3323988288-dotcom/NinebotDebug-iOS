@@ -176,7 +176,7 @@ struct VehicleHandshakeView: View {
                     } label: {
                         Label(model.isPairing ? "配对中…" : "临时配对认证", systemImage: "key.horizontal")
                     }
-                    .buttonStyle(model.isAuthenticated ? TintedButtonStyle() : FilledButtonStyle())
+                    .modifier(PairButtonStyle(authenticated: model.isAuthenticated))
                     .disabled(model.isAuthenticated || model.isPairing || model.ota?.running == true)
 
                     Button(role: .destructive) {
@@ -465,6 +465,20 @@ struct VehicleHandshakeView: View {
                 Button("关闭") { model.dismissOTA() }
                     .buttonStyle(TintedButtonStyle())
             }
+        }
+    }
+}
+
+/// `buttonStyle` needs one concrete style type, so the pair button switches
+/// between the two looks through a modifier instead of a ternary.
+private struct PairButtonStyle: ViewModifier {
+    let authenticated: Bool
+
+    func body(content: Content) -> some View {
+        if authenticated {
+            content.buttonStyle(TintedButtonStyle())
+        } else {
+            content.buttonStyle(FilledButtonStyle())
         }
     }
 }
