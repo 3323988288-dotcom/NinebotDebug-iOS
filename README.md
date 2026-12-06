@@ -56,6 +56,17 @@ xcodebuild -project ios/NinebotDebug.xcodeproj -scheme NinebotDebug \
 CI：`.github/workflows/core.yml`（Linux 容器 `swift test`）、
 `ios-build.yml`（手动，macOS runner 出未签名 IPA）。
 
+## 连接闪退的根因（1.1.0 已修）
+
+`NinebotDebug-2026-12-05-193741.ips`：`EXC_BREAKPOINT / SIGTRAP`，
+`libdispatch: BUG IN CLIENT OF LIBDISPATCH: dispatch_sync called on queue already owned by current thread`。
+
+栈：`peripheral(_:didUpdateValueFor:)` → `dispatchLocked` → `precomm` 的 completion →
+`stateQueue.sync`，而这段正在 `stateQueue` 上跑，于是重入 `dispatch_sync` 直接 abort。
+
+修法：completion 与 interim 一律由独立的 `callbackQueue` 投递；加密仍在 `stateQueue`，
+阻塞式 GATT 写入移出该队列（`sendEncryptedNoWait` 先在队列内出帧，再在队列外写）。
+
 ## 行为差异（仅两处，均有注释）
 
 1. **保存的密钥会真正使用**：Android 的 `login(key16:)` 存在但界面从未调用，每次都要按 P 键；
@@ -70,7 +81,8 @@ CI：`.github/workflows/core.yml`（Linux 容器 `swift test`）、
 | `swift test` | **19/19 通过**（Java 向量 + 目录 + 帧 + ACK + MD5/SHA-1） |
 | iOS 编译 | macOS 15.7.5 / Xcode 16.0 · **BUILD SUCCEEDED** |
 | 固件资源 | 13 个 .bin 已进 bundle（6,947,329 B 的 IPA） |
-| IPA SHA-256 | `f57070876262832d0ba68d5904bb64b02910e57525bfcfa86382905bd28c4d84` |
+| 连接闪退 | 已修复（ips: `dispatch_sync called on queue already owned`） |
+| 1.1.0 IPA | 6,957,751 B · sha256 `52a0613e9c5e3793c357f5acc47a24d636773bd6885e276aa489f8d53e8af8cd` |
 
 ## 真机未验证
 
