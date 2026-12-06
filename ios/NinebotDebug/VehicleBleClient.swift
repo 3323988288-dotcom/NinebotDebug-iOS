@@ -88,6 +88,16 @@ public final class VehicleBleClient: NSObject {
     private let writeLock = NSLock()
     private var writeCompletion: (() -> Void)?
     private var poweredOn = false
+    /// Set while the user intends to stay connected; a disconnect that arrives
+    /// during the handshake must not be reported as a normal teardown.
+    private var wantsConnection = false
+    /// Prevents the previous link's late callbacks from starting a second
+    /// handshake on the new connection.
+    private var handshakeToken = 0
+    private var handshakeStartedToken = -1
+    /// Peripherals we cancelled on purpose; their late disconnect callbacks are
+    /// ignored so they cannot tear down the connection that replaced them.
+    private var superseded: Set<UUID> = []
     private var connectingName: String?
     private var connectCompletion: ((Error?) -> Void)?
 
@@ -131,6 +141,8 @@ public final class VehicleBleClient: NSObject {
             highestReceived = -1
             authenticated = false
             pending = nil
+            wantsConnection = true
+            handshakeToken += 1
             deviceName = advertisedName ?? ""
         }
 
@@ -142,6 +154,13 @@ public final class VehicleBleClient: NSObject {
         listener?.onStatus("正在建立 GATT 连接…")
 
         cbQueue.async {
+            // A previous session may still be tearing down; drop it first so the
+            // new connect is not cancelled by the old peripheral's disconnect.
+            if let previous = self.peripheral {
+                self.superseded.insert(previous.identifier)
+                self.central.cancelPeripheralConnection(previous)
+                self.peripheral = nil
+            }
             guard self.poweredOn else {
                 self.dispatchFailure("请先开启系统蓝牙")
                 return
@@ -158,6 +177,8 @@ public final class VehicleBleClient: NSObject {
 
     public func disconnect() {
         stateQueue.async {
+            self.wantsConnection = false
+            self.handshakeToken += 1
             self.authenticated = false
             self.failPendingLocked(Failure.message("Bluetooth disconnected"))
             self.parser.reset()
@@ -847,11 +868,24 @@ public final class VehicleBleClient: NSObject {
     /// Chunked write on `writeQueue`; the CoreBluetooth callbacks arrive on
     /// `cbQueue`, so the semaphores below cannot deadlock.
     private func writeWire(_ wire: [UInt8], wait: TimeInterval) throws {
+        do {
+            try writeWireOnce(wire, wait: wait, type: writeType)
+        } catch {
+            // The vehicle does not answer ATT write requests on some firmware;
+            // fall back to a without-response write instead of failing the link.
+            guard writeType == .withResponse else { throw error }
+            listener?.onLog("写入无应答，改用 writeWithoutResponse 重试")
+            writeType = .withoutResponse
+            try writeWireOnce(wire, wait: NinebotFrames.iapGattCallbackWait, type: .withoutResponse)
+        }
+    }
+
+    private func writeWireOnce(_ wire: [UInt8], wait: TimeInterval, type: CBCharacteristicWriteType) throws {
         try writeQueue.sync {
             guard let peripheral, let tx else {
                 throw Failure.message("蓝牙写入通道不可用")
             }
-            let maxLength = max(1, peripheral.maximumWriteValueLength(for: writeType))
+            let maxLength = max(1, peripheral.maximumWriteValueLength(for: type))
             var offset = 0
             while offset < wire.count {
                 let count = min(maxLength, wire.count - offset)
@@ -862,10 +896,11 @@ public final class VehicleBleClient: NSObject {
                 writeLock.lock()
                 writeCompletion = { semaphore.signal() }
                 writeLock.unlock()
-                peripheral.writeValue(chunk, for: tx, type: writeType)
-                let timeout = writeType == .withoutResponse ? NinebotFrames.iapGattCallbackWait : max(wait, 1.5)
-                if semaphore.wait(timeout: .now() + timeout) == .timedOut, writeType == .withResponse {
+                peripheral.writeValue(chunk, for: tx, type: type)
+                let timeout = type == .withoutResponse ? NinebotFrames.iapGattCallbackWait : max(wait, 3)
+                if semaphore.wait(timeout: .now() + timeout) == .timedOut, type == .withResponse {
                     writeLock.lock(); writeCompletion = nil; writeLock.unlock()
+                    self.listener?.onLog("GATT write 无回调（\(timeout)s），按已发送处理")
                     throw Failure.timeout
                 }
                 writeLock.lock(); writeCompletion = nil; writeLock.unlock()
@@ -946,6 +981,7 @@ extension VehicleBleClient: CBCentralManagerDelegate {
     }
 
     public func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        listener?.onLog("GATT 已连接 \(peripheral.identifier.uuidString.prefix(8))")
         listener?.onStatus("GATT 已连接，正在发现服务…")
         peripheral.delegate = self
         peripheral.discoverServices([
@@ -967,16 +1003,25 @@ extension VehicleBleClient: CBCentralManagerDelegate {
         didDisconnectPeripheral peripheral: CBPeripheral,
         error: Error?
     ) {
+        if superseded.remove(peripheral.identifier) != nil { return }
+        // Only the current peripheral matters; a stale one (replaced by a new
+        // connect) must not clear the live link.
+        guard self.peripheral == nil || self.peripheral == peripheral else { return }
         tx = nil
         rx = nil
         self.peripheral = nil
+        let wants = stateQueue.sync { wantsConnection }
         stateQueue.async { self.authenticated = false }
+        if wants {
+            listener?.onStatus("车辆断开：\(error?.localizedDescription ?? "链路中断")")
+        }
         listener?.onDisconnected(error?.localizedDescription ?? "车辆蓝牙已断开")
     }
 }
 
 extension VehicleBleClient: CBPeripheralDelegate {
     public func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
+        listener?.onLog("服务发现完成：\((peripheral.services ?? []).map { $0.uuid.uuidString }.joined(separator: ","))")
         if let error {
             dispatchFailure("服务发现失败：\(error.localizedDescription)")
             return
@@ -1008,11 +1053,19 @@ extension VehicleBleClient: CBPeripheralDelegate {
             if characteristic.uuid == VehicleBleClient.txNordic
                 || characteristic.uuid == VehicleBleClient.txNinebot {
                 tx = characteristic
-                writeType = characteristic.properties.contains(.write) ? .withResponse : .withoutResponse
+                // Android: WRITE_NO_RESPONSE when the property exists, otherwise
+                // WRITE_TYPE_DEFAULT. The vehicle does not send ATT write
+                // responses, so preferring .withResponse makes every write hang
+                // until it times out.
+                writeType = characteristic.properties.contains(.writeWithoutResponse)
+                    ? .withoutResponse
+                    : .withResponse
+                listener?.onLog("tx properties=\(characteristic.properties.rawValue) writeType=\(writeType == .withoutResponse ? "noResponse" : "response")")
             }
             if characteristic.uuid == VehicleBleClient.rxNordic
                 || characteristic.uuid == VehicleBleClient.rxNinebot {
                 rx = characteristic
+                listener?.onLog("rx properties=\(characteristic.properties.rawValue) indicates=\(characteristic.properties.contains(.indicate))")
             }
         }
         guard let rx else {
@@ -1032,6 +1085,7 @@ extension VehicleBleClient: CBPeripheralDelegate {
             return
         }
         guard characteristic.isNotifying else { return }
+        let token = stateQueue.sync { handshakeToken }
         listener?.onStatus("蓝牙通道已连接，正在识别车辆…")
         do {
             encryption = try NinebotEncryption2(bluetoothName: deviceName)
@@ -1039,6 +1093,14 @@ extension VehicleBleClient: CBPeripheralDelegate {
             dispatchFailure("Encryption2 初始化失败")
             return
         }
+        // Each connection attempts the handshake once; a late notification-state
+        // callback from the previous link is ignored.
+        let shouldStart = stateQueue.sync { () -> Bool in
+            guard handshakeStartedToken != token else { return false }
+            handshakeStartedToken = token
+            return true
+        }
+        guard shouldStart else { return }
         precomm { result in
             if case .failure(let error) = result {
                 self.dispatchFailure(error.localizedDescription)
