@@ -981,7 +981,7 @@ extension VehicleBleClient: CBCentralManagerDelegate {
     }
 
     public func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
-        listener?.onLog("GATT 已连接 \(peripheral.identifier.uuidString.prefix(8))")
+        listener?.onLog("GATT 已连接 \(peripheral.identifier.uuidString.prefix(8)) maxWrite=\(peripheral.maximumWriteValueLength(for: .withoutResponse))B")
         listener?.onStatus("GATT 已连接，正在发现服务…")
         peripheral.delegate = self
         peripheral.discoverServices([
