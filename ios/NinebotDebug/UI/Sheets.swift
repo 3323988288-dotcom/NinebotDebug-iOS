@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
+import NinebotDebugCore
 
 // MARK: - Disclaimer (Android SplashActivity)
 
@@ -15,23 +16,25 @@ struct DisclaimerView: View {
                     .font(.system(size: 52, weight: .regular))
                     .foregroundStyle(Theme.accent)
                 Text("九号调试")
-                    .font(.system(size: 26, weight: .bold))
+                    .font(.headline2)
+                    .foregroundStyle(Theme.ink)
                 Text("DIS / TFT 仪表固件工具")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                    .font(.bodyText)
+                    .foregroundStyle(Theme.inkSecondary)
             }
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    Text("免责声明").font(.headline)
+                    Text("免责声明").font(.cardTitle).foregroundStyle(Theme.ink)
                     Text("本工具用于个人设备调试与固件维护。固件写入可能导致仪表失效、车辆不可用或失去保修。")
                     Text("写入前请确认车辆型号、仪表方案和固件版本完全匹配。标注为“第三方用户上传固件”的文件由使用者自行确认来源、完整性和适用性。")
                     Text("因选错型号或写入不匹配固件造成的后果，由使用者自行承担。")
                     Text("App 只在蓝牙范围内与车辆通信，不上传任何数据。")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Theme.inkSecondary)
                 }
                 .font(.system(size: 15))
-                .lineSpacing(4)
+                .foregroundStyle(Theme.ink)
+                .lineSpacing(5)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 24)
                 .padding(.vertical, 24)
@@ -41,16 +44,12 @@ struct DisclaimerView: View {
                 onAccept()
             } label: {
                 Text("我已知晓并继续")
-                    .font(.headline)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 4)
             }
-            .buttonStyle(.borderedProminent)
-            .tint(Theme.accent)
+            .buttonStyle(FilledButtonStyle())
             .padding(.horizontal, 24)
             .padding(.bottom, 28)
         }
-        .background(Theme.background.ignoresSafeArea())
+        .background(Theme.canvas.ignoresSafeArea())
     }
 }
 
@@ -66,7 +65,7 @@ struct LogSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 5) {
                     if model.logLines.isEmpty {
-                        Text("暂无记录").font(.caption).foregroundStyle(.secondary)
+                        Text("暂无记录").font(.footnote).foregroundStyle(Theme.inkSecondary)
                     } else {
                         ForEach(model.logLines) { LogRow(line: $0) }
                     }
@@ -74,7 +73,7 @@ struct LogSheet: View {
                 .padding(16)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .background(Theme.background.ignoresSafeArea())
+            .background(Theme.canvas.ignoresSafeArea())
             .navigationTitle("报告")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -124,7 +123,8 @@ struct ColorSheet: View {
                     )
 
                 ColorPicker("选择颜色", selection: binding, supportsOpacity: false)
-                    .font(.headline)
+                    .font(.cardTitle)
+                    .foregroundStyle(Theme.ink)
 
                 HStack(spacing: 12) {
                     ForEach(Self.presets, id: \.self) { value in
@@ -147,16 +147,12 @@ struct ColorSheet: View {
                     dismiss()
                 } label: {
                     Text("发送到两侧灯条")
-                        .font(.headline)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 4)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(Theme.accent)
+                .buttonStyle(FilledButtonStyle())
                 .disabled(model.ota?.running == true)
             }
             .padding(20)
-            .background(Theme.background.ignoresSafeArea())
+            .background(Theme.canvas.ignoresSafeArea())
             .navigationTitle("灯条颜色")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

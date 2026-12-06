@@ -2,6 +2,8 @@ import SwiftUI
 import UniformTypeIdentifiers
 import NinebotDebugCore
 
+/// Apple-style single screen: hero status → device list → firmware profile →
+/// write actions → custom firmware → handle light → report.
 struct VehicleHandshakeView: View {
     @EnvironmentObject private var model: VehicleHandshakeModel
 
@@ -16,49 +18,54 @@ struct VehicleHandshakeView: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(spacing: 14) {
-                    connectionCard
-                    if !model.hits.isEmpty { resultsCard }
-                    if let ota = model.ota { progressCard(ota) }
-                    firmwareCard
-                    writeCard
-                    customCard
-                    lightCard
-                    logCard
+                VStack(spacing: 28) {
+                    hero
+                    connectionPanel
+                    if !model.hits.isEmpty { devicePanel }
+                    if let ota = model.ota { progressPanel(ota) }
+                    firmwarePanel
+                    writePanel
+                    customPanel
+                    lightPanel
+                    reportPanel
+                    footer
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
+                .padding(.horizontal, 20)
+                .padding(.top, 8)
+                .padding(.bottom, 40)
             }
-            .background(Theme.background.ignoresSafeArea())
-            .navigationTitle("九号调试")
+            .background(Theme.canvas.ignoresSafeArea())
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Text("九号调试")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(Theme.ink)
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         showLog = true
                     } label: {
-                        Image(systemName: "text.alignleft")
+                        Image(systemName: "list.bullet.rectangle")
+                            .foregroundStyle(Theme.accent)
                     }
                 }
             }
             .sheet(isPresented: $showLog) { LogSheet() }
             .sheet(isPresented: $showColorSheet) { ColorSheet() }
             .sheet(isPresented: $importDIS) {
-                FirmwareImporter(tft: false) { url in
-                    model.importFirmware(from: url, tft: false)
-                }
+                FirmwareImporter(tft: false) { model.importFirmware(from: $0, tft: false) }
             }
             .sheet(isPresented: $importTFT) {
-                FirmwareImporter(tft: true) { url in
-                    model.importFirmware(from: url, tft: true)
-                }
+                FirmwareImporter(tft: true) { model.importFirmware(from: $0, tft: true) }
             }
-            .confirmationDialog("固件型号", isPresented: $showProfilePicker, titleVisibility: .visible) {
+            .confirmationDialog("选择固件型号", isPresented: $showProfilePicker, titleVisibility: .visible) {
                 ForEach(FirmwareLibrary.profiles, id: \.self) { profile in
                     Button(profile) { model.selectedFirmware = profile }
                 }
                 Button("取消", role: .cancel) {}
             } message: {
-                Text("切换后，写入项会按该型号的固件库执行")
+                Text("写入项会按所选型号的固件库执行")
             }
             .alert(item: $prompt) { prompt in
                 Alert(
@@ -94,212 +101,234 @@ struct VehicleHandshakeView: View {
         }
     }
 
-    // MARK: - Connection
+    // MARK: - Hero
 
-    private var phaseColor: Color {
+    private var phaseTint: Color {
         switch model.phase {
-        case .authenticated: return Theme.success
-        case .connecting, .scanning, .ready: return Theme.warning
-        case .failed: return Theme.accent
-        case .idle: return .secondary
+        case .authenticated: return Theme.green
+        case .connecting, .scanning, .ready: return Theme.orange
+        case .failed: return Theme.red
+        case .idle: return Theme.inkTertiary
         }
     }
 
-    private var phaseLabel: String {
+    private var phaseText: String {
         switch model.phase {
         case .idle: return "未连接"
         case .scanning: return "扫描中"
         case .connecting: return "连接中"
-        case .ready: return "已连接 · 未认证"
+        case .ready: return "已连接"
         case .authenticated: return "已认证"
         case .failed: return "已断开"
         }
     }
 
-    private var connectionCard: some View {
-        Card(title: "车辆", subtitle: model.statusText) {
-            HStack(spacing: 8) {
-                StatusDot(color: phaseColor)
-                Text(phaseLabel)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(phaseColor)
-                Spacer()
-                Text(model.deviceLabel)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
+    private var hero: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("仪表固件")
+                .font(.headline1)
+                .foregroundStyle(Theme.ink)
+            Text(model.statusText)
+                .font(.bodyText)
+                .foregroundStyle(Theme.inkSecondary)
+                .fixedSize(horizontal: false, vertical: true)
 
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
+                Pill(text: phaseText, tint: phaseTint)
+                if let identity = model.identity {
+                    Pill(text: model.deviceLabel, tint: Theme.accent)
+                    if identity.savedKey {
+                        Pill(text: "车端存有密钥", tint: Theme.inkSecondary)
+                    }
+                }
+            }
+            .padding(.top, 2)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    // MARK: - Connection
+
+    private var connectionPanel: some View {
+        Panel(title: "连接车辆", subtitle: "扫描 8 秒；无过滤模式会列出全部 BLE 广播") {
+            HStack(spacing: 12) {
                 Button {
                     model.scan(unfiltered: false)
                 } label: {
                     Label("扫描车辆", systemImage: "dot.radiowaves.left.and.right")
-                        .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(Theme.accent)
+                .buttonStyle(FilledButtonStyle())
                 .disabled(model.isBusy)
 
                 Button {
                     model.scan(unfiltered: true)
                 } label: {
                     Label("无过滤", systemImage: "antenna.radiowaves.left.and.right")
-                        .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(TintedButtonStyle())
                 .disabled(model.isBusy)
             }
 
             if model.identity != nil {
-                HStack(spacing: 10) {
+                HStack(spacing: 12) {
                     Button {
                         model.pair()
                     } label: {
                         Label(model.isPairing ? "配对中…" : "临时配对认证", systemImage: "key.horizontal")
-                            .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(model.isAuthenticated ? Color.secondary : Theme.accent)
+                    .buttonStyle(model.isAuthenticated ? TintedButtonStyle() : FilledButtonStyle())
                     .disabled(model.isAuthenticated || model.isPairing || model.ota?.running == true)
 
                     Button(role: .destructive) {
                         model.disconnect()
                     } label: {
                         Text("断开")
-                            .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(TintedButtonStyle(tint: Theme.red))
                 }
 
                 if let identity = model.identity {
                     Text(identity.savedKey
-                         ? "车端已保存 BLE 密码；本机钥匙串中的密钥会自动尝试认证。"
-                         : "车端没有保存 BLE 密码，需要一次临时配对（通电后短按 P 键确认）。")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                         ? "车端已保存 BLE 密码。本机钥匙串中的密钥会自动尝试认证。"
+                         : "车端没有保存 BLE 密码，需要一次临时配对：通电后短按车上 P 键确认。")
+                        .font(.footnote)
+                        .foregroundStyle(Theme.inkSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
     }
 
-    private var resultsCard: some View {
-        Card(title: "发现的设备", subtitle: "\(model.hits.count) 个 · 点按连接") {
-            ForEach(model.hits) { hit in
-                Button {
-                    model.connect(hit)
-                } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: "bicycle")
-                            .foregroundStyle(Theme.accent)
-                            .frame(width: 26)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(hit.modelLabel ?? hit.name)
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(.primary)
-                            Text("\(hit.name) · \(hit.rssi) dBm")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
+    private var devicePanel: some View {
+        Panel(title: "发现 \(model.hits.count) 台设备", subtitle: "点按连接；信号越强越靠前") {
+            VStack(spacing: 0) {
+                ForEach(Array(model.hits.enumerated()), id: \.element.id) { index, hit in
+                    Button {
+                        model.connect(hit)
+                    } label: {
+                        HStack(spacing: 14) {
+                            Image(systemName: "scooter")
+                                .font(.system(size: 18))
+                                .foregroundStyle(Theme.accent)
+                                .frame(width: 26)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(hit.modelLabel ?? hit.name)
+                                    .font(.system(size: 16, weight: .medium))
+                                    .foregroundStyle(Theme.ink)
+                                Text("\(hit.name) · \(hit.rssi) dBm")
+                                    .font(.footnote)
+                                    .foregroundStyle(Theme.inkSecondary)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(Theme.inkTertiary)
                         }
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.tertiary)
+                        .padding(.vertical, 12)
                     }
-                    .padding(.vertical, 4)
+                    .buttonStyle(.plain)
+                    .disabled(model.isBusy)
+                    if index < model.hits.count - 1 {
+                        Divider().overlay(Theme.hairline)
+                    }
                 }
-                .buttonStyle(.plain)
-                .disabled(model.isBusy)
-                Divider()
             }
         }
     }
 
-    // MARK: - Firmware
+    // MARK: - Firmware profile
 
-    private var firmwareCard: some View {
-        Card(title: "固件型号", subtitle: "扫描到 0WDA / 4LDA / 2PDE / 1RDA 会自动切换") {
+    private var firmwarePanel: some View {
+        Panel(title: "固件型号", subtitle: "0WDA / 4LDA / 2PDE / 1RDA 连接后自动切换") {
             Button {
                 guard model.ota?.running != true else { return }
                 showProfilePicker = true
             } label: {
-                HStack {
-                    VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 14) {
+                    VStack(alignment: .leading, spacing: 4) {
                         Text(model.selectedFirmware)
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(.primary)
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(Theme.ink)
                         Text(model.hasTFT ? "含 TFT 内置固件" : "无 TFT 内置固件")
-                            .font(.caption)
-                            .foregroundStyle(model.hasTFT ? .secondary : Theme.warning)
+                            .font(.footnote)
+                            .foregroundStyle(model.hasTFT ? Theme.inkSecondary : Theme.orange)
                     }
                     Spacer()
                     Image(systemName: "chevron.up.chevron.down")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Theme.inkTertiary)
                 }
-                .padding(12)
-                .background(Color(uiColor: .tertiarySystemFill))
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .padding(16)
+                .background(Theme.elevated)
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(Theme.hairline, lineWidth: 1)
+                )
             }
             .buttonStyle(.plain)
 
-            HStack {
-                Text("基线 \(model.firmwareProfileLabel)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Spacer()
-            }
+            Text("基线 \(model.firmwareProfileLabel)")
+                .font(.footnote)
+                .foregroundStyle(Theme.inkSecondary)
         }
     }
 
-    private var writeCard: some View {
-        Card(
+    // MARK: - Writes
+
+    private var writePanel: some View {
+        Panel(
             title: "固件写入",
             subtitle: model.isAuthenticated
-                ? "两次确认；写入期间保持车辆上电"
-                : "未认证：点击写入会提示先连接车辆"
+                ? "两次确认；写入期间保持车辆上电，不要锁车"
+                : "未认证：点按写入会提示先连接车辆"
         ) {
-            operation(.stock, icon: "arrow.counterclockwise", title: "DIS · 原厂基线",
-                      detail: "\(model.firmwareProfileLabel) · 恢复出厂显示固件")
-            Divider()
-            operation(.speed, icon: "speedometer", title: "DIS · 速度解锁",
-                      detail: "只解除速度显示上限 · \(model.selectedFirmware)",
-                      destructive: true, badge: model.speedThirdPartyNote)
-            if model.hasVoltageVariants {
-                Divider()
-                operation(.voltageUnlock, icon: "textformat.123", title: "DIS · 显示解锁 + 时间电压",
-                          detail: "解锁显示内容并启用时间电压源", destructive: true)
-                Divider()
-                operation(.voltageStock, icon: "clock.arrow.circlepath", title: "DIS · 原厂 + 时间电压",
-                          detail: "原厂显示内容，使用时间电压源")
-            }
-            if model.hasTFT {
-                Divider()
-                operation(.tftStock, icon: "display", title: "TFT · 原厂 v341",
-                          detail: "恢复内置 TFT 固件")
-            } else {
-                Text("当前方案没有内置 TFT 固件；TFT 写入已禁用")
-                    .font(.caption)
-                    .foregroundStyle(Theme.warning)
+            VStack(spacing: 0) {
+                writeRow(.stock, icon: "arrow.counterclockwise", title: "DIS · 原厂基线",
+                         detail: "\(model.firmwareProfileLabel) · 恢复出厂显示")
+                Divider().overlay(Theme.hairline)
+                writeRow(.speed, icon: "speedometer", title: "DIS · 速度解锁",
+                         detail: "只解除速度显示上限 · \(model.selectedFirmware)",
+                         destructive: true, note: model.speedThirdPartyNote)
+                if model.hasVoltageVariants {
+                    Divider().overlay(Theme.hairline)
+                    writeRow(.voltageUnlock, icon: "textformat.123", title: "DIS · 显示解锁 + 时间电压",
+                             detail: "解锁显示内容并启用时间电压源", destructive: true)
+                    Divider().overlay(Theme.hairline)
+                    writeRow(.voltageStock, icon: "clock.arrow.circlepath", title: "DIS · 原厂 + 时间电压",
+                             detail: "原厂显示内容，使用时间电压源")
+                }
+                if model.hasTFT {
+                    Divider().overlay(Theme.hairline)
+                    writeRow(.tftStock, icon: "display", title: "TFT · 原厂 v341",
+                             detail: "恢复内置 TFT 固件")
+                } else {
+                    Divider().overlay(Theme.hairline)
+                    Text("当前方案没有内置 TFT 固件，TFT 写入不可用")
+                        .font(.footnote)
+                        .foregroundStyle(Theme.orange)
+                        .padding(.top, 12)
+                }
             }
         }
     }
 
-    private func operation(
+    private func writeRow(
         _ kind: VehicleHandshakeModel.FirmwareKind,
         icon: String,
         title: String,
         detail: String,
         destructive: Bool = false,
-        badge: String? = nil
+        note: String? = nil
     ) -> some View {
         Button {
             guard model.ota?.running != true else { return }
             guard model.isAuthenticated else {
-                model.alertMessage = "车辆尚未完成 Encryption2 认证，请先在上方连接并配对"
+                model.alertMessage = "车辆尚未完成 Encryption2 认证，请先连接并完成配对"
                 return
             }
             prompt = FlashPrompt(kind: kind, stage: .first)
         } label: {
-            OperationRow(icon: icon, title: title, detail: detail, badge: badge, destructive: destructive)
+            ActionRow(icon: icon, title: title, detail: detail, note: note, destructive: destructive)
         }
         .buttonStyle(.plain)
         .disabled(model.ota?.running == true)
@@ -307,107 +336,134 @@ struct VehicleHandshakeView: View {
 
     // MARK: - Custom firmware
 
-    private var customCard: some View {
-        Card(title: "自定义固件", subtitle: "从文件导入，导入后同样走两次确认") {
-            customRow(title: "DIS 固件", firmware: model.customDIS,
-                      onPick: { importDIS = true },
-                      onWrite: { prompt = FlashPrompt(kind: .customDIS, stage: .first) },
-                      enabled: model.ota?.running != true && model.customDIS != nil)
-            Divider()
-            customRow(title: "TFT 固件", firmware: model.customTFT,
-                      onPick: { importTFT = true },
-                      onWrite: { prompt = FlashPrompt(kind: .customTFT, stage: .first) },
-                      enabled: model.ota?.running != true && model.customTFT != nil)
+    private var customPanel: some View {
+        Panel(title: "自定义固件", subtitle: "从文件导入；写入前校验大小与 SHA-256") {
+            VStack(spacing: 16) {
+                customRow(
+                    title: "DIS 固件",
+                    firmware: model.customDIS,
+                    pick: { importDIS = true },
+                    write: { prompt = FlashPrompt(kind: .customDIS, stage: .first) },
+                    enabled: model.ota?.running != true && model.customDIS != nil
+                )
+                Divider().overlay(Theme.hairline)
+                customRow(
+                    title: "TFT 固件",
+                    firmware: model.customTFT,
+                    pick: { importTFT = true },
+                    write: { prompt = FlashPrompt(kind: .customTFT, stage: .first) },
+                    enabled: model.ota?.running != true && model.customTFT != nil
+                )
+            }
         }
     }
 
     private func customRow(
         title: String,
         firmware: VehicleHandshakeModel.LocalFirmware?,
-        onPick: @escaping () -> Void,
-        onWrite: @escaping () -> Void,
+        pick: @escaping () -> Void,
+        write: @escaping () -> Void,
         enabled: Bool
     ) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(title).font(.subheadline.weight(.semibold))
+        VStack(alignment: .leading, spacing: 10) {
+            Text(title)
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(Theme.ink)
             if let firmware {
                 Text("\(firmware.name) · \(firmware.sizeLabel)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Text("SHA-256 \(firmware.sha256.prefix(20))…")
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(.tertiary)
+                    .font(.footnote)
+                    .foregroundStyle(Theme.inkSecondary)
+                Text("SHA-256 \(firmware.sha256.prefix(24))…")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(Theme.inkTertiary)
             } else {
-                Text("未选择文件").font(.caption).foregroundStyle(.secondary)
+                Text("未选择文件")
+                    .font(.footnote)
+                    .foregroundStyle(Theme.inkTertiary)
             }
-            HStack(spacing: 10) {
-                Button("选择文件", action: onPick)
-                    .buttonStyle(.bordered)
-                    .frame(maxWidth: .infinity)
-                Button("写入", action: onWrite)
-                    .buttonStyle(.borderedProminent)
-                    .tint(Theme.accent)
-                    .frame(maxWidth: .infinity)
+            HStack(spacing: 12) {
+                Button("选择文件", action: pick)
+                    .buttonStyle(TintedButtonStyle())
+                Button("写入", action: write)
+                    .buttonStyle(FilledButtonStyle(tint: Theme.accent))
                     .disabled(!enabled)
+                    .opacity(enabled ? 1 : 0.4)
             }
         }
-        .padding(.vertical, 4)
     }
 
-    // MARK: - Light
+    // MARK: - Handle light
 
-    private var lightCard: some View {
-        Card(title: "灯条颜色", subtitle: "两侧 RGB 同时设置") {
-            HStack(spacing: 14) {
-                RoundedRectangle(cornerRadius: 10)
+    private var lightPanel: some View {
+        Panel(title: "灯条颜色", subtitle: "两侧 RGB 灯条同时设为同一颜色") {
+            HStack(spacing: 16) {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .fill(Color(hex: model.lightColor))
-                    .frame(width: 46, height: 32)
+                    .frame(width: 58, height: 38)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(Theme.hairline, lineWidth: 1)
+                    )
                 Text(model.lightHex)
-                    .font(.system(size: 14, weight: .semibold, design: .monospaced))
+                    .font(.system(size: 15, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Theme.ink)
                 Spacer()
                 Button("调整") { showColorSheet = true }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(TintedButtonStyle())
+                    .frame(width: 92)
                 Button("发送") { model.sendHandleColor() }
-                    .buttonStyle(.borderedProminent)
-                    .tint(Theme.accent)
+                    .buttonStyle(FilledButtonStyle())
+                    .frame(width: 92)
                     .disabled(model.ota?.running == true)
             }
         }
     }
 
-    // MARK: - Logs
+    // MARK: - Report
 
-    private var logCard: some View {
-        Card(title: "报告", subtitle: "最近 \(min(model.logLines.count, 5)) 条") {
-            if model.logLines.isEmpty {
-                Text("暂无记录").font(.caption).foregroundStyle(.secondary)
-            } else {
-                VStack(alignment: .leading, spacing: 4) {
+    private var reportPanel: some View {
+        Panel(title: "报告", subtitle: model.logLines.isEmpty ? "暂无记录" : "最近 \(min(model.logLines.count, 5)) 条") {
+            if !model.logLines.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
                     ForEach(model.logLines.suffix(5)) { LogRow(line: $0) }
                 }
             }
             Button("查看完整报告") { showLog = true }
-                .buttonStyle(.bordered)
+                .buttonStyle(TintedButtonStyle())
         }
     }
 
-    private func progressCard(_ ota: VehicleHandshakeModel.OTAState) -> some View {
-        Card(title: ota.outcome ?? "写入中", subtitle: ota.title) {
+    private var footer: some View {
+        VStack(spacing: 6) {
+            Text("仅本机与车辆之间通信")
+                .font(.system(size: 12))
+                .foregroundStyle(Theme.inkTertiary)
+            Text("固件写入有风险，选错型号可能导致仪表失效")
+                .font(.system(size: 12))
+                .foregroundStyle(Theme.inkTertiary)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.top, 4)
+    }
+
+    private func progressPanel(_ ota: VehicleHandshakeModel.OTAState) -> some View {
+        Panel(title: ota.outcome ?? "写入中", subtitle: ota.title) {
             if ota.running {
                 ProgressView(value: Double(max(0, min(100, ota.percent))), total: 100)
                     .tint(Theme.accent)
             }
             Text(ota.stage)
-                .font(.caption)
-                .foregroundStyle(ota.outcome == nil ? .secondary : (ota.outcome?.contains("失败") == true ? Theme.accent : Theme.success))
+                .font(.footnote)
+                .foregroundStyle(ota.outcome == nil ? Theme.inkSecondary
+                                 : (ota.outcome?.contains("失败") == true ? Theme.red : Theme.green))
             if ota.packetCount > 0 {
                 Text("\(ota.percent)%  (\(ota.packetIndex)/\(ota.packetCount))")
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundStyle(Theme.inkSecondary)
             }
             if !ota.running {
                 Button("关闭") { model.dismissOTA() }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(TintedButtonStyle())
             }
         }
     }
@@ -425,16 +481,15 @@ private struct FlashPrompt: Identifiable {
     var confirmLabel: String { stage == .first ? "继续" : "确认写入" }
 
     var message: String {
-        let target = targetLabel
         switch stage {
         case .first:
-            var text = "目标：\(target)\n\n写入期间保持车辆上电，不要锁车或断开蓝牙。"
+            var text = "目标：\(targetLabel)\n\n写入期间保持车辆上电，不要锁车或断开蓝牙。"
             if kind == .speed {
                 text += "\n\n此固件只解除仪表速度显示上限，不包含时间电压、灯条或其他显示修改。"
             }
             return text
         case .second:
-            return "即将向 \(target) 写入固件。\n\n再次确认继续写入。"
+            return "即将向 \(targetLabel) 写入固件。\n\n再次确认继续写入。"
         }
     }
 
@@ -446,7 +501,7 @@ private struct FlashPrompt: Identifiable {
     }
 }
 
-// MARK: - Colour helpers
+// MARK: - Colour bridge
 
 extension Color {
     init(hex: UInt32) {
