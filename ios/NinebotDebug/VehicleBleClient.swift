@@ -867,40 +867,52 @@ public final class VehicleBleClient: NSObject {
 
     /// Chunked write on `writeQueue`; the CoreBluetooth callbacks arrive on
     /// `cbQueue`, so the semaphores below cannot deadlock.
+    /// Writes one complete wire frame.
+    ///
+    /// The Ninebot UART write characteristic is write-without-response (the real
+    /// traffic log shows `tx properties=12`). `writeValue` on a without-response
+    /// characteristic is asynchronous and can be silently dropped by the
+    /// controller, so — like the dashboard client — this honours
+    /// `canSendWriteWithoutResponse` and waits for `peripheralIsReady(toSend…)`
+    /// instead of assuming the buffer is free.
     private func writeWire(_ wire: [UInt8], wait: TimeInterval) throws {
-        do {
-            try writeWireOnce(wire, wait: wait, type: writeType)
-        } catch {
-            // The vehicle does not answer ATT write requests on some firmware;
-            // fall back to a without-response write instead of failing the link.
-            guard writeType == .withResponse else { throw error }
-            listener?.onLog("写入无应答，改用 writeWithoutResponse 重试")
-            writeType = .withoutResponse
-            try writeWireOnce(wire, wait: NinebotFrames.iapGattCallbackWait, type: .withoutResponse)
-        }
-    }
-
-    private func writeWireOnce(_ wire: [UInt8], wait: TimeInterval, type: CBCharacteristicWriteType) throws {
         try writeQueue.sync {
             guard let peripheral, let tx else {
                 throw Failure.message("蓝牙写入通道不可用")
             }
+            let type = writeType
             let maxLength = max(1, peripheral.maximumWriteValueLength(for: type))
             var offset = 0
+
             while offset < wire.count {
                 let count = min(maxLength, wire.count - offset)
                 let chunk = Data(wire[offset..<(offset + count)])
                 offset += count
+
+                if type == .withoutResponse {
+                    if !peripheral.canSendWriteWithoutResponse {
+                        listener?.onLog("写缓冲已满，等待 peripheralIsReady")
+                        let ready = DispatchSemaphore(value: 0)
+                        writeLock.lock()
+                        writeCompletion = { ready.signal() }
+                        writeLock.unlock()
+                        _ = ready.wait(timeout: .now() + 2)
+                        writeLock.lock(); writeCompletion = nil; writeLock.unlock()
+                    }
+                    let ready = peripheral.canSendWriteWithoutResponse
+                    peripheral.writeValue(chunk, for: tx, type: .withoutResponse)
+                    listener?.onLog("TX \(chunk.count)B withoutResponse ready=\(ready)")
+                    continue
+                }
 
                 let semaphore = DispatchSemaphore(value: 0)
                 writeLock.lock()
                 writeCompletion = { semaphore.signal() }
                 writeLock.unlock()
                 peripheral.writeValue(chunk, for: tx, type: type)
-                let timeout = type == .withoutResponse ? NinebotFrames.iapGattCallbackWait : max(wait, 3)
-                if semaphore.wait(timeout: .now() + timeout) == .timedOut, type == .withResponse {
+                if semaphore.wait(timeout: .now() + max(wait, 3)) == .timedOut {
                     writeLock.lock(); writeCompletion = nil; writeLock.unlock()
-                    self.listener?.onLog("GATT write 无回调（\(timeout)s），按已发送处理")
+                    listener?.onLog("GATT write 无回调（\(Int(max(wait, 3)))s）")
                     throw Failure.timeout
                 }
                 writeLock.lock(); writeCompletion = nil; writeLock.unlock()
@@ -1072,7 +1084,18 @@ extension VehicleBleClient: CBPeripheralDelegate {
             dispatchFailure("Ninebot GATT 服务存在，但没有预期的写入/通知特征")
             return
         }
-        peripheral.setNotifyValue(true, for: rx)
+        guard tx != nil else {
+            dispatchFailure("Ninebot GATT 服务存在，但缺少写入特征")
+            return
+        }
+        if rx.isNotifying {
+            // Already subscribed (reconnect on a system-held link): no state
+            // change callback will arrive, so start the handshake here.
+            listener?.onLog("通知已处于开启状态，直接开始握手")
+            startHandshake()
+        } else {
+            peripheral.setNotifyValue(true, for: rx)
+        }
     }
 
     public func peripheral(
@@ -1084,8 +1107,27 @@ extension VehicleBleClient: CBPeripheralDelegate {
             dispatchFailure("启用车辆通知失败：\(error.localizedDescription)")
             return
         }
-        guard characteristic.isNotifying else { return }
+        guard characteristic.isNotifying else {
+            listener?.onLog("通知状态回调：isNotifying=false")
+            return
+        }
+        startHandshake()
+    }
+
+    /// Runs 0x5B once per connection, retrying like the dashboard client when the
+    /// vehicle stays silent (a without-response write can still be dropped).
+    private func startHandshake() {
         let token = stateQueue.sync { handshakeToken }
+        let shouldStart = stateQueue.sync { () -> Bool in
+            guard handshakeStartedToken != token else { return false }
+            handshakeStartedToken = token
+            return true
+        }
+        guard shouldStart else {
+            listener?.onLog("握手已在本连接中启动，忽略重复回调")
+            return
+        }
+
         listener?.onStatus("蓝牙通道已连接，正在识别车辆…")
         do {
             encryption = try NinebotEncryption2(bluetoothName: deviceName)
@@ -1093,20 +1135,33 @@ extension VehicleBleClient: CBPeripheralDelegate {
             dispatchFailure("Encryption2 初始化失败")
             return
         }
-        // Each connection attempts the handshake once; a late notification-state
-        // callback from the previous link is ignored.
-        let shouldStart = stateQueue.sync { () -> Bool in
-            guard handshakeStartedToken != token else { return false }
-            handshakeStartedToken = token
-            return true
-        }
-        guard shouldStart else { return }
-        precomm { result in
-            if case .failure(let error) = result {
-                self.dispatchFailure(error.localizedDescription)
+        precomm(attempt: 1, token: token)
+    }
+
+    private func precomm(attempt: Int, token: Int) {
+        listener?.onLog("0x5B PRE_COMM 第 \(attempt) 次")
+        precomm { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success:
+                return
+            case .failure(let error):
+                let stillCurrent = self.stateQueue.sync { self.handshakeToken == token }
+                var retryable = false
+                if case Failure.timeout = error { retryable = true }
+                guard retryable, attempt < 3, stillCurrent else {
+                    self.dispatchFailure(error.localizedDescription)
+                    return
+                }
+                self.listener?.onLog("0x5B 无应答，3 秒后重试（\(attempt)/3）")
+                self.stateQueue.asyncAfter(deadline: .now() + 3) {
+                    guard self.handshakeToken == token else { return }
+                    self.precomm(attempt: attempt + 1, token: token)
+                }
             }
         }
     }
+
 
     public func peripheral(
         _ peripheral: CBPeripheral,
@@ -1121,6 +1176,14 @@ extension VehicleBleClient: CBPeripheralDelegate {
                 self.dispatchLocked(frame)
             }
         }
+    }
+
+    public func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {
+        writeLock.lock()
+        let completion = writeCompletion
+        writeCompletion = nil
+        writeLock.unlock()
+        completion?()
     }
 
     public func peripheral(
