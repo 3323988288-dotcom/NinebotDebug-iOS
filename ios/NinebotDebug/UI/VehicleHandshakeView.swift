@@ -10,10 +10,8 @@ struct VehicleHandshakeView: View {
     @State private var acceptedDisclaimer = false
     @State private var importDIS = false
     @State private var importTFT = false
-    @State private var showColorSheet = false
     @State private var showLog = false
     @State private var prompt: FlashPrompt?
-    @State private var showProfilePicker = false
 
     var body: some View {
         NavigationStack {
@@ -52,20 +50,11 @@ struct VehicleHandshakeView: View {
                 }
             }
             .sheet(isPresented: $showLog) { LogSheet() }
-            .sheet(isPresented: $showColorSheet) { ColorSheet() }
             .sheet(isPresented: $importDIS) {
                 FirmwareImporter(tft: false) { model.importFirmware(from: $0, tft: false) }
             }
             .sheet(isPresented: $importTFT) {
                 FirmwareImporter(tft: true) { model.importFirmware(from: $0, tft: true) }
-            }
-            .confirmationDialog("选择固件型号", isPresented: $showProfilePicker, titleVisibility: .visible) {
-                ForEach(FirmwareLibrary.profiles, id: \.self) { profile in
-                    Button(profile) { model.selectedFirmware = profile }
-                }
-                Button("取消", role: .cancel) {}
-            } message: {
-                Text("写入项会按所选型号的固件库执行")
             }
             .alert(item: $prompt) { prompt in
                 Alert(
@@ -240,9 +229,18 @@ struct VehicleHandshakeView: View {
 
     private var firmwarePanel: some View {
         Panel(title: "固件型号", subtitle: "0WDA / 4LDA / 2PDE / 1RDA 连接后自动切换") {
-            Button {
-                guard model.ota?.running != true else { return }
-                showProfilePicker = true
+            Menu {
+                ForEach(FirmwareLibrary.profiles, id: \.self) { profile in
+                    Button {
+                        model.selectedFirmware = profile
+                    } label: {
+                        if profile == model.selectedFirmware {
+                            Label(profile, systemImage: "checkmark")
+                        } else {
+                            Text(profile)
+                        }
+                    }
+                }
             } label: {
                 HStack(spacing: 14) {
                     VStack(alignment: .leading, spacing: 4) {
@@ -255,6 +253,7 @@ struct VehicleHandshakeView: View {
                     }
                     Spacer()
                     Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(Theme.inkTertiary)
                 }
                 .padding(16)
@@ -265,11 +264,17 @@ struct VehicleHandshakeView: View {
                         .stroke(Theme.hairline, lineWidth: 1)
                 )
             }
-            .buttonStyle(.plain)
+            .disabled(model.ota?.running == true)
 
-            Text("基线 \(model.firmwareProfileLabel)")
-                .font(.footnote)
-                .foregroundStyle(Theme.inkSecondary)
+            HStack(spacing: 8) {
+                Text("基线")
+                    .font(.footnote)
+                    .foregroundStyle(Theme.inkTertiary)
+                Text(model.firmwareProfileLabel)
+                    .font(.footnote)
+                    .foregroundStyle(Theme.inkSecondary)
+                Spacer()
+            }
         }
     }
 
@@ -396,27 +401,130 @@ struct VehicleHandshakeView: View {
 
     private var lightPanel: some View {
         Panel(title: "灯条颜色", subtitle: "两侧 RGB 灯条同时设为同一颜色") {
+            // Preview + hex
             HStack(spacing: 16) {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .fill(Color(hex: model.lightColor))
-                    .frame(width: 58, height: 38)
+                    .frame(height: 64)
                     .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
                             .stroke(Theme.hairline, lineWidth: 1)
                     )
-                Text(model.lightHex)
-                    .font(.system(size: 15, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(Theme.ink)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(model.lightHex)
+                        .font(.system(size: 17, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(Theme.ink)
+                    Text(model.lightColor == 0xFFFFFF ? "白光" : "自定义")
+                        .font(.footnote)
+                        .foregroundStyle(Theme.inkSecondary)
+                }
                 Spacer()
-                Button("调整") { showColorSheet = true }
-                    .buttonStyle(TintedButtonStyle())
-                    .frame(width: 92)
-                Button("发送") { model.sendHandleColor() }
-                    .buttonStyle(FilledButtonStyle())
-                    .frame(width: 92)
-                    .disabled(model.ota?.running == true)
             }
+
+            // Hue
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("色相").font(.footnote).foregroundStyle(Theme.inkSecondary)
+                    Spacer()
+                    Text("\(Int(hue.wrappedValue * 360))°")
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundStyle(Theme.inkTertiary)
+                }
+                Slider(value: hue, in: 0...1)
+                    .tint(Color(hue: hue.wrappedValue, saturation: 1, brightness: 1))
+            }
+
+            // Brightness / saturation
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("亮度").font(.footnote).foregroundStyle(Theme.inkSecondary)
+                    Spacer()
+                    Text("\(Int(brightness.wrappedValue * 100))%")
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundStyle(Theme.inkTertiary)
+                }
+                Slider(value: brightness, in: 0.15...1)
+                    .tint(Color(hex: model.lightColor))
+            }
+
+            // Presets
+            HStack(spacing: 12) {
+                ForEach(Self.presets, id: \.self) { value in
+                    Button {
+                        model.lightColor = value
+                    } label: {
+                        Circle()
+                            .fill(Color(hex: value))
+                            .frame(width: 34, height: 34)
+                            .overlay(
+                                Circle().stroke(
+                                    model.lightColor == value ? Theme.ink.opacity(0.35) : Theme.hairline,
+                                    lineWidth: model.lightColor == value ? 2 : 1
+                                )
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+                Spacer()
+            }
+
+            Button {
+                model.sendHandleColor()
+            } label: {
+                Label("发送到两侧灯条", systemImage: "light.beacon.max")
+            }
+            .buttonStyle(FilledButtonStyle())
+            .disabled(model.ota?.running == true)
         }
+    }
+
+    private static let presets: [UInt32] = [
+        0xFF40A0, 0x40E0FF, 0x7C4DFF,
+        0x3DFF88, 0xFFF06A, 0xFFFFFF
+    ]
+
+    /// HSB accessors so the sliders and the stored word stay in sync.
+    private var hue: Binding<Double> {
+        Binding(
+            get: { Double(hsb.wrappedValue.h) },
+            set: { value in
+                let current = hsb.wrappedValue
+                model.lightColor = Self.word(h: value, s: max(current.s, 0.55), b: current.b)
+            }
+        )
+    }
+
+    private var brightness: Binding<Double> {
+        Binding(
+            get: { Double(hsb.wrappedValue.b) },
+            set: { value in
+                let current = hsb.wrappedValue
+                model.lightColor = Self.word(h: current.h, s: current.s, b: value)
+            }
+        )
+    }
+
+    private var hsb: Binding<(h: Double, s: Double, b: Double)> {
+        Binding(
+            get: {
+                let ui = UIColor(Color(hex: model.lightColor))
+                var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+                if ui.getHue(&h, saturation: &s, brightness: &b, alpha: &a) {
+                    return (Double(h), Double(s), Double(b))
+                }
+                return (0.9, 0.7, 1.0)
+            },
+            set: { value in
+                model.lightColor = Self.word(h: value.h, s: value.s, b: value.b)
+            }
+        )
+    }
+
+    private static func word(h: Double, s: Double, b: Double) -> UInt32 {
+        let color = UIColor(hue: CGFloat(h), saturation: CGFloat(s), brightness: CGFloat(b), alpha: 1)
+        var r: CGFloat = 0, g: CGFloat = 0, bl: CGFloat = 0, a: CGFloat = 0
+        color.getRed(&r, green: &g, blue: &bl, alpha: &a)
+        return (UInt32(r * 255) << 16) | (UInt32(g * 255) << 8) | UInt32(bl * 255)
     }
 
     // MARK: - Report
