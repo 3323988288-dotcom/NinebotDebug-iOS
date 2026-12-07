@@ -107,10 +107,17 @@ final class FrameTests: XCTestCase {
     /// Java keeps the unconsumed tail and drops leading garbage one byte at a time.
     func testFrameBufferDropsGarbageAndKeepsTail() {
         var buffer = NinebotFrameBuffer()
-        let wire: [UInt8] = [0x5A, 0xA5, 0x01, 0x04, 0x3E, 0x5B, 0x01, 0x00] + [UInt8](repeating: 0, count: 13)
-        XCTAssertEqual(buffer.append([0xFF, 0x00, 0x5A]).count, 0, "片头垃圾与半个帧头都不能出帧")
-        XCTAssertEqual(buffer.pendingByteCount, 3)
-        let frames = buffer.append(Array(wire.dropFirst(2)) + Array(wire))
+        // payloadLength = 1 → wire length 14: 7 header/payload + 4 MAC + 2 counter.
+        let wire: [UInt8] = [0x5A, 0xA5, 0x01, 0x04, 0x3E, 0x5B, 0x01, 0xAA,
+                             0x00, 0x00, 0x00, 0x00, 0x00, 0x01]
+        XCTAssertEqual(wire.count, 14)
+
+        // Garbage is dropped; the trailing 5A is a frame start and must be kept.
+        XCTAssertEqual(buffer.append([0xFF, 0x00, 0x5A]).count, 0)
+        XCTAssertEqual(buffer.pendingByteCount, 1)
+
+        // Completing that frame yields exactly one frame, leaving nothing behind.
+        let frames = buffer.append(Array(wire.dropFirst()))
         XCTAssertEqual(frames.count, 1)
         XCTAssertEqual(frames[0], wire)
         XCTAssertEqual(buffer.pendingByteCount, 0)
