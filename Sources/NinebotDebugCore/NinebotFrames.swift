@@ -118,6 +118,11 @@ public struct NinebotFrameBuffer {
     }
 
     /// Appends a notification chunk and returns every complete wire frame.
+    ///
+    /// Java `handleNotification` appends to a `ByteArrayOutputStream`, scans for
+    /// `5A A5`, drops non-matching leading bytes one at a time, and keeps the
+    /// unconsumed tail for the next notification. Identical here, including the
+    /// `payloadLength + 13` wire length.
     public mutating func append(_ chunk: [UInt8]) -> [[UInt8]] {
         buffer.append(contentsOf: chunk)
         var frames: [[UInt8]] = []
@@ -136,4 +141,7 @@ public struct NinebotFrameBuffer {
         if offset > 0 { buffer.removeFirst(offset) }
         return frames
     }
+
+    /// Bytes currently held back waiting for the rest of a frame.
+    public var pendingByteCount: Int { buffer.count }
 }

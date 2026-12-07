@@ -259,32 +259,52 @@ public final class VehicleBleClient: NSObject {
     // MARK: - Login / pair
 
     public func login(key16: [UInt8], completion: @escaping (Result<Void, Error>) -> Void) {
+        if let identity = currentIdentity {
+            login(identity: identity, key16: key16, completion: completion)
+            return
+        }
         precomm { result in
             switch result {
             case .failure(let error):
                 completion(.failure(error))
             case .success(let identity):
-                guard identity.savedKey else {
-                    completion(.failure(Failure.message("车辆没有已保存的 BLE 密码，请先临时配对")))
-                    return
-                }
-                self.listener?.onStatus("正在使用本机保存的密钥认证…")
-                do {
-                    try self.stateQueue.sync {
-                        try self.encryption?.establish(password16: key16, auth16: identity.authParameter)
-                        self.counter = 2
-                        self.highestReceived = -1
-                    }
-                } catch {
-                    completion(.failure(error))
-                    return
-                }
-                self.authenticate(serialBytes: identity.serialBytes, completion: completion)
+                self.login(identity: identity, key16: key16, completion: completion)
             }
         }
     }
 
+    /// Android `login(Identity, key16)`.
+    public func login(
+        identity: Identity,
+        key16: [UInt8],
+        completion: @escaping (Result<Void, Error>) -> Void
+    ) {
+        guard identity.savedKey else {
+            completion(.failure(Failure.message("车辆没有已保存的 BLE 密码，请先临时配对")))
+            return
+        }
+        listener?.onStatus("正在使用本机保存的密钥认证…")
+        do {
+            try stateQueue.sync {
+                try self.encryption?.establish(password16: key16, auth16: identity.authParameter)
+                self.counter = 2
+                self.highestReceived = -1
+            }
+        } catch {
+            completion(.failure(error))
+            return
+        }
+        authenticate(serialBytes: identity.serialBytes, completion: completion)
+    }
+
     public func pair(completion: @escaping (Result<[UInt8], Error>) -> Void) {
+        // Android's UI passes the identity it already got from the automatic
+        // 0x5B handshake (`client.pair(currentIdentity)`). Re-sending 0x5B would
+        // consume another counter value and reset the vehicle's state machine.
+        if let identity = currentIdentity {
+            pair(identity: identity, completion: completion)
+            return
+        }
         precomm { result in
             switch result {
             case .failure(let error):
@@ -600,7 +620,7 @@ public final class VehicleBleClient: NSObject {
         let beginPayload = NinebotFrames.intLE(firmware.count) + MD5Bridge.hash(firmware)
         let packetCount = (firmware.count + NinebotFrames.tftIAPLength - 1) / NinebotFrames.tftIAPLength
 
-        listener.onStage("TFT OTA：trans_mode=5，IAP BEGIN，size=\(firmware.count)")
+        listener.onStage("TFT OTA：trans_mode=5，IAP BEGIN，size=\(firmware.count)，md5=\(MD5Bridge.hex(firmware))")
         let beginResponse = try iapRequest(
             board: NinebotFrames.boardTFT,
             command: NinebotFrames.cmdIAPBegin,
@@ -832,8 +852,13 @@ public final class VehicleBleClient: NSObject {
                 interim(plain)
             }
         } catch {
+            // Java lets the throw escape `handleNotification`, which calls
+            // fail(): log, disconnect, notify. Same here — a frame we cannot
+            // decrypt means the link state is unknown, not just this request.
             self.pending = nil
+            let message = (error as? Failure)?.errorDescription ?? error.localizedDescription
             self.deliver(.failure(error), to: pending.box.completion)
+            self.dispatchFailure("处理车辆通知失败：\(message)")
         }
     }
 
@@ -1247,5 +1272,9 @@ extension VehicleBleClient: CBPeripheralDelegate {
 private enum MD5Bridge {
     static func hash(_ data: [UInt8]) -> [UInt8] {
         MD5.hash(data)
+    }
+
+    static func hex(_ data: [UInt8]) -> String {
+        MD5.hash(data).map { String(format: "%02x", $0) }.joined()
     }
 }

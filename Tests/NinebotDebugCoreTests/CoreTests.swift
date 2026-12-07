@@ -96,6 +96,26 @@ final class FrameTests: XCTestCase {
         XCTAssertFalse(NinebotFrames.isMatchingIAPAck(ack, minimumAckIndex: 4))
     }
 
+    /// Java `serial.matches("[A-Z0-9]{14}")` is a full match.
+    func testSerialValidationIsAnchored() {
+        XCTAssertTrue(VehicleModelCatalog.isValidVehicleSerial("0WDAL2424J2912"))
+        XCTAssertFalse(VehicleModelCatalog.isValidVehicleSerial("x0WDAL2424J2912x"))
+        XCTAssertFalse(VehicleModelCatalog.isValidVehicleSerial("0WDAL2424J291"))
+        XCTAssertFalse(VehicleModelCatalog.isValidVehicleSerial("0wdal2424j2912"))
+    }
+
+    /// Java keeps the unconsumed tail and drops leading garbage one byte at a time.
+    func testFrameBufferDropsGarbageAndKeepsTail() {
+        var buffer = NinebotFrameBuffer()
+        let wire: [UInt8] = [0x5A, 0xA5, 0x01, 0x04, 0x3E, 0x5B, 0x01, 0x00] + [UInt8](repeating: 0, count: 13)
+        XCTAssertEqual(buffer.append([0xFF, 0x00, 0x5A]).count, 0, "片头垃圾与半个帧头都不能出帧")
+        XCTAssertEqual(buffer.pendingByteCount, 3)
+        let frames = buffer.append(Array(wire.dropFirst(2)) + Array(wire))
+        XCTAssertEqual(frames.count, 1)
+        XCTAssertEqual(frames[0], wire)
+        XCTAssertEqual(buffer.pendingByteCount, 0)
+    }
+
     func testFrameBufferReassemblesSplitNotifications() {
         var buffer = NinebotFrameBuffer()
         let wire: [UInt8] = [0x5A, 0xA5, 0x00, 0x04, 0x3E, 0x5B, 0x01] + [0, 0, 0, 0, 0, 0]

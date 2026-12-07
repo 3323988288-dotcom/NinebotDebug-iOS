@@ -83,8 +83,12 @@ public enum VehicleModelCatalog {
     }
 
     /// 14-character serial returned by the vehicle during pre-communication.
+    ///
+    /// Java used `serial.matches("[A-Z0-9]{14}")`, which is a **full** match;
+    /// `range(of:)` would accept a 14-character substring inside junk, so the
+    /// pattern is anchored here to stay identical.
     public static func isValidVehicleSerial(_ serial: String) -> Bool {
-        serial.range(of: "[A-Z0-9]{14}", options: .regularExpression) != nil
+        serial.range(of: "^[A-Z0-9]{14}$", options: .regularExpression) != nil
     }
 
     private static func normalize(_ value: String?) -> String {
