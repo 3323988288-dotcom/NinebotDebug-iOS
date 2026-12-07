@@ -75,6 +75,13 @@ public final class VehicleBleClient: NSObject {
     private var peripheral: CBPeripheral?
     private var tx: CBCharacteristic?
     private var rx: CBCharacteristic?
+    /// Every notify/indicate characteristic we found (Nordic and vendor layouts
+    /// both exist on this vehicle); all are subscribed so a reply cannot be lost
+    /// because it arrived on the other service.
+    private var receiveChars: [CBCharacteristic] = []
+    /// How many services still owe a characteristics callback before the link
+    /// can be considered "all characteristics known".
+    private var pendingServiceDiscoveries = 0
     private var writeType: CBCharacteristicWriteType = .withResponse
 
     private var encryption: NinebotEncryption2?
@@ -143,6 +150,10 @@ public final class VehicleBleClient: NSObject {
             pending = nil
             wantsConnection = true
             handshakeToken += 1
+            receiveChars = []
+            pendingServiceDiscoveries = 0
+            rx = nil
+            tx = nil
             deviceName = advertisedName ?? ""
         }
 
@@ -182,6 +193,8 @@ public final class VehicleBleClient: NSObject {
             self.authenticated = false
             self.failPendingLocked(Failure.message("Bluetooth disconnected"))
             self.parser.reset()
+            self.receiveChars = []
+            self.pendingServiceDiscoveries = 0
         }
         cbQueue.async {
             if let peripheral = self.peripheral {
@@ -1039,17 +1052,21 @@ extension VehicleBleClient: CBPeripheralDelegate {
             return
         }
         let services = peripheral.services ?? []
-        if let service = services.first(where: { $0.uuid == VehicleBleClient.serviceNordic }) {
-            listener?.onLog("匹配 Ninebot service=nordic")
-            peripheral.discoverCharacteristics(nil, for: service)
+        // This vehicle advertises BOTH the Nordic and the vendor 6E400001 layout.
+        // The reply can arrive on either one's 6E400003, so discover every match
+        // instead of stopping at the first (which lost every notification).
+        let targets = services.filter {
+            $0.uuid == VehicleBleClient.serviceNordic || $0.uuid == VehicleBleClient.serviceNinebot
+        }
+        guard !targets.isEmpty else {
+            dispatchFailure("该设备没有官方 Ninebot GATT 服务；可能是选错 BLE 设备，未发送握手")
             return
         }
-        if let service = services.first(where: { $0.uuid == VehicleBleClient.serviceNinebot }) {
-            listener?.onLog("匹配 Ninebot service=vendor")
+        stateQueue.sync { self.pendingServiceDiscoveries = targets.count }
+        for service in targets {
+            listener?.onLog("发现服务 \(service.uuid.uuidString)，查找特征")
             peripheral.discoverCharacteristics(nil, for: service)
-            return
         }
-        dispatchFailure("该设备没有官方 Ninebot GATT 服务；可能是选错 BLE 设备，未发送握手")
     }
 
     public func peripheral(
@@ -1062,40 +1079,45 @@ extension VehicleBleClient: CBPeripheralDelegate {
             return
         }
         for characteristic in service.characteristics ?? [] {
-            if characteristic.uuid == VehicleBleClient.txNordic
-                || characteristic.uuid == VehicleBleClient.txNinebot {
-                tx = characteristic
-                // Android: WRITE_NO_RESPONSE when the property exists, otherwise
-                // WRITE_TYPE_DEFAULT. The vehicle does not send ATT write
-                // responses, so preferring .withResponse makes every write hang
-                // until it times out.
-                writeType = characteristic.properties.contains(.writeWithoutResponse)
-                    ? .withoutResponse
-                    : .withResponse
-                listener?.onLog("tx properties=\(characteristic.properties.rawValue) writeType=\(writeType == .withoutResponse ? "noResponse" : "response")")
+            let props = characteristic.properties
+            if props.contains(.write) || props.contains(.writeWithoutResponse) {
+                if tx == nil {
+                    tx = characteristic
+                    writeType = props.contains(.writeWithoutResponse) ? .withoutResponse : .withResponse
+                    listener?.onLog("tx \(characteristic.uuid.uuidString) properties=\(props.rawValue) writeType=\(writeType == .withoutResponse ? "noResponse" : "response")")
+                }
             }
-            if characteristic.uuid == VehicleBleClient.rxNordic
-                || characteristic.uuid == VehicleBleClient.rxNinebot {
-                rx = characteristic
-                listener?.onLog("rx properties=\(characteristic.properties.rawValue) indicates=\(characteristic.properties.contains(.indicate))")
+            if (props.contains(.notify) || props.contains(.indicate)),
+               !receiveChars.contains(where: { $0 === characteristic }) {
+                receiveChars.append(characteristic)
+                listener?.onLog("rx \(characteristic.uuid.uuidString) properties=\(props.rawValue) indicates=\(props.contains(.indicate))")
             }
         }
-        guard let rx else {
-            dispatchFailure("Ninebot GATT 服务存在，但没有预期的写入/通知特征")
-            return
+
+        let remaining = stateQueue.sync { () -> Int in
+            pendingServiceDiscoveries = max(0, pendingServiceDiscoveries - 1)
+            return pendingServiceDiscoveries
         }
+        guard remaining == 0 else { return }
+
         guard tx != nil else {
             dispatchFailure("Ninebot GATT 服务存在，但缺少写入特征")
             return
         }
-        if rx.isNotifying {
-            // Already subscribed (reconnect on a system-held link): no state
-            // change callback will arrive, so start the handshake here.
+        guard !receiveChars.isEmpty else {
+            dispatchFailure("Ninebot GATT 服务存在，但没有通知特征")
+            return
+        }
+
+        for characteristic in receiveChars where !characteristic.isNotifying {
+            peripheral.setNotifyValue(true, for: characteristic)
+            listener?.onLog("订阅通知 \(characteristic.uuid.uuidString)")
+        }
+        if receiveChars.contains(where: { $0.isNotifying }) {
             listener?.onLog("通知已处于开启状态，直接开始握手")
             startHandshake()
-        } else {
-            peripheral.setNotifyValue(true, for: rx)
         }
+        // Otherwise didUpdateNotificationStateFor starts the handshake.
     }
 
     public func peripheral(
@@ -1107,10 +1129,8 @@ extension VehicleBleClient: CBPeripheralDelegate {
             dispatchFailure("启用车辆通知失败：\(error.localizedDescription)")
             return
         }
-        guard characteristic.isNotifying else {
-            listener?.onLog("通知状态回调：isNotifying=false")
-            return
-        }
+        listener?.onLog("通知状态 \(characteristic.uuid.uuidString) notifying=\(characteristic.isNotifying) err=\(error?.localizedDescription ?? "无")")
+        guard characteristic.isNotifying else { return }
         startHandshake()
     }
 
@@ -1168,8 +1188,12 @@ extension VehicleBleClient: CBPeripheralDelegate {
         didUpdateValueFor characteristic: CBCharacteristic,
         error: Error?
     ) {
-        guard error == nil, let value = characteristic.value else { return }
+        guard error == nil, let value = characteristic.value else {
+            listener?.onLog("RX 读取失败：\(error?.localizedDescription ?? "无值")")
+            return
+        }
         let bytes = [UInt8](value)
+        listener?.onLog("RX \(bytes.count)B @\(characteristic.uuid.uuidString.prefix(8)) \(bytes.map { String(format: "%02x", $0) }.joined())")
         stateQueue.async {
             let frames = self.parser.append(bytes)
             for frame in frames {
