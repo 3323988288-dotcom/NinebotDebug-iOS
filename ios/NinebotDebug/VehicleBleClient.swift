@@ -83,6 +83,8 @@ public final class VehicleBleClient: NSObject {
     /// can be considered "all characteristics known".
     private var pendingServiceDiscoveries = 0
     private var primaryServiceUUID: CBUUID?
+    /// The service not in use; tried once if the preferred one never answers.
+    private var alternateService: CBService?
     private var expectedTxUUID = CBUUID(string: "6e400002-b5a3-f393-e0a9-e50e24dcca9e")
     private var expectedRxUUID = CBUUID(string: "6e400003-b5a3-f393-e0a9-e50e24dcca9e")
     private var writeType: CBCharacteristicWriteType = .withResponse
@@ -156,6 +158,7 @@ public final class VehicleBleClient: NSObject {
             receiveChars = []
             pendingServiceDiscoveries = 0
             primaryServiceUUID = nil
+            alternateService = nil
             rx = nil
             tx = nil
             deviceName = advertisedName ?? ""
@@ -1104,6 +1107,7 @@ extension VehicleBleClient: CBPeripheralDelegate {
             dispatchFailure("该设备没有官方 Ninebot GATT 服务；可能是选错 BLE 设备，未发送握手")
             return
         }
+        alternateService = services.first { $0.uuid != service.uuid }
         expectedTxUUID = txUUID
         expectedRxUUID = rxUUID
         primaryServiceUUID = service.uuid
@@ -1148,14 +1152,25 @@ extension VehicleBleClient: CBPeripheralDelegate {
         writeType = write.properties.contains(.writeWithoutResponse) ? .withoutResponse : .withResponse
         listener?.onLog("tx properties=0x\(String(write.properties.rawValue, radix: 16)) rx properties=0x\(String(notify.properties.rawValue, radix: 16)) writeType=\(writeType == .withoutResponse ? "noResponse" : "response")")
 
-        receiveChars = [notify]
-        if notify.isNotifying {
+        // Android subscribes only to RX, but on this vehicle the reply may also
+        // surface on another notify characteristic of the same service (both
+        // 6E400002 and 6E400003 report notify-capable properties on some
+        // firmware). Subscribing to all of them costs nothing and removes a
+        // silent-loss path.
+        receiveChars = characteristics.filter {
+            $0.properties.contains(.notify) || $0.properties.contains(.indicate)
+        }
+        if !receiveChars.contains(where: { $0 === notify }) { receiveChars.append(notify) }
+
+        let pendingSubscription = receiveChars.filter { !$0.isNotifying }
+        for characteristic in pendingSubscription {
+            listener?.onLog("订阅通知 \(characteristic.uuid.uuidString)")
+            peripheral.setNotifyValue(true, for: characteristic)
+        }
+        if pendingSubscription.isEmpty {
             listener?.onLog("通知已处于开启状态，直接开始握手")
             startHandshake()
-            return
         }
-        listener?.onLog("订阅通知 \(notify.uuid.uuidString)")
-        peripheral.setNotifyValue(true, for: notify)
     }
 
     public func peripheral(
@@ -1163,10 +1178,6 @@ extension VehicleBleClient: CBPeripheralDelegate {
         didUpdateNotificationStateFor characteristic: CBCharacteristic,
         error: Error?
     ) {
-        if let error {
-            dispatchFailure("启用车辆通知失败：\(error.localizedDescription)")
-            return
-        }
         let detail = error?.localizedDescription ?? "无"
         listener?.onLog("通知状态 \(characteristic.uuid.uuidString) notifying=\(characteristic.isNotifying) err=\(detail)")
         guard receiveChars.contains(where: { $0 === characteristic }) else { return }
@@ -1204,7 +1215,12 @@ extension VehicleBleClient: CBPeripheralDelegate {
     }
 
     private func precomm(attempt: Int, token: Int) {
-        listener?.onLog("0x5B PRE_COMM 第 \(attempt) 次")
+        let plain: [UInt8] = [0x5A, 0xA5, 0x00, 0x3E, 0x04, 0x5B, 0x00]
+        var preview = "未初始化"
+        if let encryption, let wire = try? encryption.encryptInitial(plain) {
+            preview = wire.map { String(format: "%02x", $0) }.joined()
+        }
+        listener?.onLog("0x5B PRE_COMM 第 \(attempt) 次 wire=\(preview)")
         precomm { [weak self] result in
             guard let self else { return }
             switch result {
@@ -1214,7 +1230,15 @@ extension VehicleBleClient: CBPeripheralDelegate {
                 let stillCurrent = self.stateQueue.sync { self.handshakeToken == token }
                 var retryable = false
                 if case Failure.timeout = error { retryable = true }
-                guard retryable, attempt < 3, stillCurrent else {
+                guard retryable, stillCurrent else {
+                    self.dispatchFailure(error.localizedDescription)
+                    return
+                }
+                guard attempt < 3 else {
+                    // Both services advertise 6E400001 on this vehicle; if the
+                    // preferred one never answers, try the other once before
+                    // giving up on the link.
+                    if self.switchToAlternateService() { return }
                     self.dispatchFailure(error.localizedDescription)
                     return
                 }
@@ -1227,6 +1251,22 @@ extension VehicleBleClient: CBPeripheralDelegate {
         }
     }
 
+
+    /// Re-points tx/rx at the other 6E400001 service and re-subscribes.
+    private func switchToAlternateService() -> Bool {
+        guard let peripheral, let alternate = alternateService else { return false }
+        let toVendor = alternate.uuid == VehicleBleClient.serviceNinebot
+        listener?.onLog("首选服务无应答，改用另一个 6E400001（\(alternate.uuid.uuidString)）重试")
+        expectedTxUUID = toVendor ? VehicleBleClient.txNinebot : VehicleBleClient.txNordic
+        expectedRxUUID = toVendor ? VehicleBleClient.rxNinebot : VehicleBleClient.rxNordic
+        primaryServiceUUID = alternate.uuid
+        alternateService = nil
+        tx = nil
+        receiveChars = []
+        stateQueue.sync { handshakeStartedToken = -1 }
+        peripheral.discoverCharacteristics([expectedTxUUID, expectedRxUUID], for: alternate)
+        return true
+    }
 
     public func peripheral(
         _ peripheral: CBPeripheral,
