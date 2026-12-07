@@ -112,11 +112,13 @@ final class FrameTests: XCTestCase {
                              0x00, 0x00, 0x00, 0x00, 0x00, 0x01]
         XCTAssertEqual(wire.count, 14)
 
-        // Garbage is dropped; the trailing 5A is a frame start and must be kept.
+        // Java advances one byte per miss and stops once fewer than 3 bytes are
+        // left, so 0xFF is dropped and {0x00, 0x5A} stays buffered.
         XCTAssertEqual(buffer.append([0xFF, 0x00, 0x5A]).count, 0)
-        XCTAssertEqual(buffer.pendingByteCount, 1)
+        XCTAssertEqual(buffer.pendingByteCount, 2)
 
-        // Completing that frame yields exactly one frame, leaving nothing behind.
+        // Completing the frame yields exactly one frame, leaving nothing behind:
+        // the buffered 0x00 is skipped and 0x5A becomes the frame start.
         let frames = buffer.append(Array(wire.dropFirst()))
         XCTAssertEqual(frames.count, 1)
         XCTAssertEqual(frames[0], wire)
