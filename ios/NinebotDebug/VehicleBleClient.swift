@@ -82,6 +82,9 @@ public final class VehicleBleClient: NSObject {
     /// How many services still owe a characteristics callback before the link
     /// can be considered "all characteristics known".
     private var pendingServiceDiscoveries = 0
+    private var primaryServiceUUID: CBUUID?
+    private var expectedTxUUID = CBUUID(string: "6e400002-b5a3-f393-e0a9-e50e24dcca9e")
+    private var expectedRxUUID = CBUUID(string: "6e400003-b5a3-f393-e0a9-e50e24dcca9e")
     private var writeType: CBCharacteristicWriteType = .withResponse
 
     private var encryption: NinebotEncryption2?
@@ -152,6 +155,7 @@ public final class VehicleBleClient: NSObject {
             handshakeToken += 1
             receiveChars = []
             pendingServiceDiscoveries = 0
+            primaryServiceUUID = nil
             rx = nil
             tx = nil
             deviceName = advertisedName ?? ""
@@ -1009,6 +1013,8 @@ extension VehicleBleClient: CBCentralManagerDelegate {
         listener?.onLog("GATT 已连接 \(peripheral.identifier.uuidString.prefix(8)) maxWrite=\(peripheral.maximumWriteValueLength(for: .withoutResponse))B")
         listener?.onStatus("GATT 已连接，正在发现服务…")
         peripheral.delegate = self
+        // Android: requestMtu(517) than discoverServices(); iOS negotiates the
+        // MTU itself, so discovery starts right away.
         peripheral.discoverServices([
             VehicleBleClient.serviceNordic,
             VehicleBleClient.serviceNinebot
@@ -1046,26 +1052,47 @@ extension VehicleBleClient: CBCentralManagerDelegate {
 
 extension VehicleBleClient: CBPeripheralDelegate {
     public func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
-        listener?.onLog("服务发现完成：\((peripheral.services ?? []).map { $0.uuid.uuidString }.joined(separator: ","))")
+        let inventory = (peripheral.services ?? []).map { $0.uuid.uuidString }.joined(separator: ",")
+        listener?.onLog("服务发现完成：[\(inventory)]")
         if let error {
             dispatchFailure("服务发现失败：\(error.localizedDescription)")
             return
         }
         let services = peripheral.services ?? []
-        // This vehicle advertises BOTH the Nordic and the vendor 6E400001 layout.
-        // The reply can arrive on either one's 6E400003, so discover every match
-        // instead of stopping at the first (which lost every notification).
-        let targets = services.filter {
-            $0.uuid == VehicleBleClient.serviceNordic || $0.uuid == VehicleBleClient.serviceNinebot
+        // Android picks the Nordic service by UUID and only falls back to the
+        // vendor layout. Taking "the first characteristic that can write"
+        // instead can land on the wrong service instance: this vehicle exposes
+        // both 6E400001 layouts, and only the one Android uses actually has the
+        // vehicle listening on its 6E400002.
+        var chosen: CBService?
+        var txUUID = VehicleBleClient.txNordic
+        var rxUUID = VehicleBleClient.rxNordic
+        if let nordic = services.first(where: { $0.uuid == VehicleBleClient.serviceNordic }) {
+            chosen = nordic
+        } else if let vendor = services.first(where: { $0.uuid == VehicleBleClient.serviceNinebot }) {
+            chosen = vendor
+            txUUID = VehicleBleClient.txNinebot
+            rxUUID = VehicleBleClient.rxNinebot
         }
-        guard !targets.isEmpty else {
+        guard let service = chosen else {
+            logGattInventory(peripheral, services)
             dispatchFailure("该设备没有官方 Ninebot GATT 服务；可能是选错 BLE 设备，未发送握手")
             return
         }
-        stateQueue.sync { self.pendingServiceDiscoveries = targets.count }
-        for service in targets {
-            listener?.onLog("发现服务 \(service.uuid.uuidString)，查找特征")
-            peripheral.discoverCharacteristics(nil, for: service)
+        expectedTxUUID = txUUID
+        expectedRxUUID = rxUUID
+        primaryServiceUUID = service.uuid
+        listener?.onLog("匹配 Ninebot service=\(service.uuid.uuidString)，查找 \(txUUID.uuidString) / \(rxUUID.uuidString)")
+        peripheral.discoverCharacteristics([txUUID, rxUUID], for: service)
+    }
+
+    /// Android `logGattInventory`.
+    private func logGattInventory(_ peripheral: CBPeripheral, _ services: [CBService]) {
+        for (index, service) in services.enumerated() {
+            listener?.onLog("GATT service[\(index + 1)] \(service.uuid.uuidString)")
+            for characteristic in service.characteristics ?? [] {
+                listener?.onLog("  char \(characteristic.uuid.uuidString) properties=0x\(String(characteristic.properties.rawValue, radix: 16))")
+            }
         }
     }
 
@@ -1074,50 +1101,36 @@ extension VehicleBleClient: CBPeripheralDelegate {
         didDiscoverCharacteristicsFor service: CBService,
         error: Error?
     ) {
+        guard service.uuid == primaryServiceUUID else {
+            listener?.onLog("忽略其他服务 \(service.uuid.uuidString)")
+            return
+        }
         if let error {
+            logGattInventory(peripheral, peripheral.services ?? [])
             dispatchFailure("特征发现失败：\(error.localizedDescription)")
             return
         }
-        for characteristic in service.characteristics ?? [] {
-            let props = characteristic.properties
-            if props.contains(.write) || props.contains(.writeWithoutResponse) {
-                if tx == nil {
-                    tx = characteristic
-                    writeType = props.contains(.writeWithoutResponse) ? .withoutResponse : .withResponse
-                    listener?.onLog("tx \(characteristic.uuid.uuidString) properties=\(props.rawValue) writeType=\(writeType == .withoutResponse ? "noResponse" : "response")")
-                }
-            }
-            if (props.contains(.notify) || props.contains(.indicate)),
-               !receiveChars.contains(where: { $0 === characteristic }) {
-                receiveChars.append(characteristic)
-                listener?.onLog("rx \(characteristic.uuid.uuidString) properties=\(props.rawValue) indicates=\(props.contains(.indicate))")
-            }
-        }
-
-        let remaining = stateQueue.sync { () -> Int in
-            pendingServiceDiscoveries = max(0, pendingServiceDiscoveries - 1)
-            return pendingServiceDiscoveries
-        }
-        guard remaining == 0 else { return }
-
-        guard tx != nil else {
-            dispatchFailure("Ninebot GATT 服务存在，但缺少写入特征")
-            return
-        }
-        guard !receiveChars.isEmpty else {
-            dispatchFailure("Ninebot GATT 服务存在，但没有通知特征")
+        let characteristics = service.characteristics ?? []
+        guard let write = characteristics.first(where: { $0.uuid == expectedTxUUID }),
+              let notify = characteristics.first(where: { $0.uuid == expectedRxUUID }) else {
+            logGattInventory(peripheral, peripheral.services ?? [])
+            dispatchFailure("Ninebot GATT 服务存在，但没有预期的写入/通知特征")
             return
         }
 
-        for characteristic in receiveChars where !characteristic.isNotifying {
-            peripheral.setNotifyValue(true, for: characteristic)
-            listener?.onLog("订阅通知 \(characteristic.uuid.uuidString)")
-        }
-        if receiveChars.contains(where: { $0.isNotifying }) {
+        tx = write
+        // Android: PROPERTY_WRITE_NO_RESPONSE present → WRITE_TYPE_NO_RESPONSE.
+        writeType = write.properties.contains(.writeWithoutResponse) ? .withoutResponse : .withResponse
+        listener?.onLog("tx properties=0x\(String(write.properties.rawValue, radix: 16)) rx properties=0x\(String(notify.properties.rawValue, radix: 16)) writeType=\(writeType == .withoutResponse ? "noResponse" : "response")")
+
+        receiveChars = [notify]
+        if notify.isNotifying {
             listener?.onLog("通知已处于开启状态，直接开始握手")
             startHandshake()
+            return
         }
-        // Otherwise didUpdateNotificationStateFor starts the handshake.
+        listener?.onLog("订阅通知 \(notify.uuid.uuidString)")
+        peripheral.setNotifyValue(true, for: notify)
     }
 
     public func peripheral(
@@ -1129,8 +1142,15 @@ extension VehicleBleClient: CBPeripheralDelegate {
             dispatchFailure("启用车辆通知失败：\(error.localizedDescription)")
             return
         }
-        listener?.onLog("通知状态 \(characteristic.uuid.uuidString) notifying=\(characteristic.isNotifying) err=\(error?.localizedDescription ?? "无")")
-        guard characteristic.isNotifying else { return }
+        let detail = error?.localizedDescription ?? "无"
+        listener?.onLog("通知状态 \(characteristic.uuid.uuidString) notifying=\(characteristic.isNotifying) err=\(detail)")
+        guard receiveChars.contains(where: { $0 === characteristic }) else { return }
+        guard characteristic.isNotifying else {
+            // Android fails here: without notifications the vehicle can never
+            // answer, so failing fast beats waiting for the 0x5B timeout.
+            if error != nil { dispatchFailure("启用车辆通知失败：\(detail)") }
+            return
+        }
         startHandshake()
     }
 
